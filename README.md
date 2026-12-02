@@ -1,30 +1,86 @@
-# Finnie — AI Finance Assistant (draft: frontend + database)
+# Finnie — AI Finance Assistant
 
-This draft covers the **React frontend**, a **FastAPI backend** and the **SQLite database**. The AI pieces (LangGraph workflow, agents, FAISS RAG, live market providers) are not built yet —
-chat currently routes with the keyword router and returns a placeholder answer, and market data is bundled sample data.
+Finnie is a multi-agent personal-finance education assistant. A **React** (Vite + TypeScript) frontend talks to a
+**FastAPI** backend with a **SQLite** database (or Turso). Chat runs through a **LangGraph** workflow of eight agents
+plus routing, guard and checking steps; answers come from a **Qdrant** knowledge base of Wikipedia pages and our own tax
+notes, live Yahoo Finance data, Wikipedia and (as a last resort) the web. Calculations are always done in Python, never
+by the LLM. Finnie explains and looks things up; it gives no personal advice and never changes your data from the chat.
+
+[spec.md](spec.md) is the product spec; [mds/](mds/README.md) holds the design decision records and the measurements
+behind them (see [Metrics and evaluations](#metrics-and-evaluations)).
+
+## Current setup
+
+| | |
+|---|---|
+| LLM | OpenAI (the key in `.env`; `llm.provider: auto` picks the first of Anthropic, OpenAI, Gemini whose key is set). The **Calculator** runs on **`gpt-4o`** (`llm.role_models.calc` in `config.yaml`, since 2026-11-27); every other step on **`gpt-4o-mini`** (`llm.models.openai`) |
+| Without a key | *Basic mode*: keyword router, Wikipedia excerpts and the Python calculators. Every LLM step has a non-LLM path |
+| Knowledge base | Qdrant Cloud collection **`finnie_kb`** (local embedded Qdrant at `src/data/qdrant/` when `QDRANT_CLUSTER_ENDPOINT` is unset): **664 documents, 13,279 chunks**, one chunk per section, split only above **250 tokens**, embedded with `BAAI/bge-small-en-v1.5` (fastembed). Categories: basics, bonds, stocks, etfs-and-mutual-funds, taxes-and-accounts, retirement, tax-notes ([RAG data design §7](mds/rag-data-design.md#7-current-index)) |
+| Other collections | `finnie_news` (news stories, refreshed every 15 min by a background poller) and `finnie_symbols` (every US-listed stock and ETF, plus currencies, crypto, commodities, rates, indices and sectors) |
+| Tax scope | **US federal income tax only**, tax years 2025 and 2026 (`src/data/tax_rules.yaml`); the tax categories of the knowledge base keep US sections only (`rag.us_only`) |
+| Market data | Yahoo Finance through yfinance, cached in SQLite (bundled sample data in `src/data/mock_market/` as the offline fallback); a Yahoo WebSocket stream for live prices |
+| Web search | Tavily, Research's last resort and the News agent's fallback (needs `TAVILY_API_KEY`) |
+| Tracing | Langfuse, one trace per chat turn with personal fields masked (needs the `LANGFUSE_*` keys) |
 
 ## Run
 
-One command starts both servers (backend :8000, frontend :5173); Ctrl+C stops both:
+One command starts both servers (backend :8000, frontend :5173); Ctrl+C stops both. It uses `.venv/bin` for Python
+**and Node**, installs the frontend packages if missing and seeds `finnie.db` if it doesn't exist:
 
 ```bash
 ./dev.sh
 ```
 
-Manual setup, if you prefer separate terminals:
+First-time setup (Python 3.11+; Node is installed into the virtualenv with nodeenv):
 
 ```bash
-# backend (Python 3.11+)
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python -m scripts.seed_db            # creates finnie.db, seeds glossary + KB metadata
-uvicorn src.api.main:app --reload    # http://localhost:8000/docs
-
-# frontend (Node 18+)
-cd frontend && npm install && npm run dev   # http://localhost:5173 (proxies /api -> :8000)
-
-pytest                                # backend tests
+pip install -r requirements.txt       # includes langchain-openai; see the key table below for other providers
+pip install nodeenv && nodeenv -p     # puts node and npm in .venv/bin, which dev.sh expects
+python -m scripts.seed_db             # creates finnie.db (or the Turso database), seeds glossary + KB metadata; idempotent
 ```
+
+Or run the two servers in separate terminals:
+
+```bash
+uvicorn src.api.main:app --reload     # http://localhost:8000/docs
+cd frontend && npm install && npm run dev   # http://localhost:5173 (proxies /api -> :8000)
+```
+
+Checks:
+
+```bash
+pytest                                # all backend tests, offline and LLM-free (tests/conftest.py)
+cd frontend && npm run build          # tsc --noEmit + vite build; the only frontend check
+```
+
+### Keys and settings (`.env`)
+
+Everything is optional; without any key the app runs in basic mode on sample data. All tunables (cache TTLs, RAG
+thresholds, risk-profile returns, feature flags) are in `config.yaml`.
+
+| Variable | What it turns on |
+|---|---|
+| `OPENAI_API_KEY` | LLM through `langchain-openai` (in requirements.txt) |
+| `ANTHROPIC_API_KEY` / `GOOGLE_API_KEY` | LLM through `langchain-anthropic` / `langchain-google-genai` (install the package yourself) |
+| `QDRANT_CLUSTER_ENDPOINT`, `QDRANT_CLUSTER_API_KEY` | Qdrant Cloud instead of the local embedded store |
+| `TAVILY_API_KEY` | Web search for Research and News |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Langfuse tracing |
+| `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN` (or `TURSO_API_KEY`) | Remote Turso database through the pure-Python driver in `src/db/turso_http.py`; the market cache then stays in a local `market_cache.db` (`MARKET_CACHE_URL` overrides) |
+| `DATABASE_URL` | Any other SQLAlchemy URL instead of `finnie.db` |
+| `CORS_ORIGINS` | Origins allowed to call the API, comma-separated (default `http://localhost:5173`) |
+
+### Knowledge base and indexes
+
+```bash
+python -m src.rag.build_index         # (re)build finnie_kb for rag.categories in config.yaml
+python -m src.rag.build_tickers       # refresh the ticker directory (mds/ticker-index.md) and finnie_symbols
+python -m scripts.market_symbols      # dry run of the market list (src/data/markets.yaml); --check-news, --write, --verify
+python -m src.kb.ingest --dry-run     # Wikipedia ingest for the knowledge-base pages
+```
+
+A category is added to `rag.categories` only after its token statistics and retrieval test are recorded in `mds/`.
+With the local embedded store only one process may open it at a time, so stop the app before `build_index`.
 
 ### Secret scanning (pre-commit)
 
@@ -41,27 +97,19 @@ gitleaks git . --redact               # optional: scan the whole history
 A false positive can be listed by its fingerprint in `.gitleaksignore`.
 
 ## Layout
+
 | Path | Purpose |
 |---|---|
-| `src/db/` | SQLAlchemy models: sessions, profiles, messages, portfolios/holdings, goals, market_cache, kb_documents, glossary_terms |
-| `src/core/` | config, deterministic calculators (portfolio metrics, goal projection), cached market service |
-| `src/workflow/` | keyword intent router (fallback; LangGraph router comes in M5) |
-| `src/api/` | FastAPI app + routers under `/api` |
-| `frontend/` | React app: Portfolio, Live Market, Research, Goals tabs, a chat dock + profile sidebar |
-| `src/rag/` | knowledge-base cleaning, section chunker, Qdrant build and search |
-| `src/data/` | sample portfolios, mock market data, knowledge-base articles (Markdown + front-matter), raw Wikipedia pages |
-
-The knowledge-base vector index is a local Qdrant collection (`finnie_kb`; see
-[RAG data design](mds/rag-data-design.md)); SQLite only stores article metadata. Build or rebuild it with:
-
-```bash
-python -m src.rag.build_index        # fetches the pages of rag.categories (config.yaml), chunks them (max 250 tokens), indexes into src/data/qdrant/
-```
-
-Indexed so far: `basics`, `bonds`, `stocks` and `etfs-and-mutual-funds` (300 pages, 5,717 chunks); each category is added after its own token stats and
-retrieval test (see [mds/](mds/README.md)). The Q&A and tax agents answer from this index and cite the exact section;
-for topics not indexed yet (best match below `rag.min_score`) they fall back to a live Wikipedia lookup. Stop the app
-before rebuilding: local Qdrant allows only one process at a time.
+| `src/api/` | FastAPI app; routers under `/api`: sessions, chat (incl. the NDJSON stream), portfolio, market (quotes, history, news, fund and stock research, market boards, live price WebSocket), goals, knowledge |
+| `src/workflow/` | The LangGraph chat workflow: `graph.py` (wiring + UI layout), `nodes.py` (every agent and step), router, proofread context, topic memory, and the Calculator, Tax, Market and News helpers ([agent code map](mds/agent-code-map.md)) |
+| `src/core/` | Config, LLM provider, Python calculators and calculation-plan engine, income tax, cached market service, market boards, portfolio data, Tavily, article reader, Langfuse tracing |
+| `src/rag/` | Knowledge-base cleaning, section chunker, Qdrant build and search; the news index and the symbol directory |
+| `src/kb/` | Live Wikipedia client (Research's first lookup) and page ingest |
+| `src/db/` | SQLAlchemy models: sessions, profiles, conversations, messages, topics, portfolios/holdings, goals, market cache, KB metadata, glossary, aliases; the Turso driver |
+| `src/data/` | Tax rules, our own tax notes, market list, sample portfolios, mock market data, raw Wikipedia pages |
+| `frontend/` | React app: Portfolio, Live Market, Research and Goals tabs, a chat dock with the agent-flow panel, and a profile sidebar |
+| `scripts/` | Database seed, knowledge-base statistics and every evaluation in [Metrics and evaluations](#metrics-and-evaluations) |
+| `tests/` | pytest suite; fixtures in `tests/data/` (KB and news snapshots, eval question sets) |
 
 ## Portfolio tab
 
@@ -143,46 +191,45 @@ Assets" is unreliable, so total assets come from `info`, covering every share cl
 government bonds, not a credit rating. A turnover of exactly 0 means "not reported". Earnings surprises come in percent
 from one endpoint and as a fraction from another, so both are made fractions.
 
-## Design notes
+## Live Market tab
 
-Decision records live in [`mds/`](mds/README.md):
+Live prices for a watchlist (kept in the browser) and any looked-up ticker, streamed from Yahoo's WebSocket
+(`src/core/live_stream.py`), with a chart (1D/1M/3M/6M/1Y) and the ticker's news, or market news when nothing is
+selected. Below it, the market overview (`GET /api/market/boards/*`, `src/core/market_boards.py`): sectors by their
+SPDR fund, a sector's industries, the 10 largest US companies, regions by their main index and today's most active
+stocks, each over 1D/1M/3M/YTD/1Y, plus sector news. The Market agent reads the same boards, so chat and charts agree.
+These endpoints are Yahoo-only: offline they say so instead of showing sample data.
 
-- [RAG data design](mds/rag-data-design.md): how the knowledge base is stored (collection → category → document →
-  section → chunk), why Qdrant over FAISS, and why each section is one chunk (never merged; split only above 250 tokens).
-- [Knowledge-base token statistics: basics](mds/kb-token-stats-basics.md): token counts per document, section and
-  paragraph for the 50 `basics` pages, plus retrieval and answer-quality tests comparing 512- and 250-token chunk limits.
-  Regenerate with `python -m scripts.kb_token_stats` and `python -m scripts.eval_retrieval`.
-- [Knowledge-base token statistics: bonds](mds/kb-token-stats-bonds.md): the same for the 50 `bonds` pages.
-- [Knowledge-base token statistics: stocks](mds/kb-token-stats-stocks.md): the same for the 150 `stocks` pages.
-- [Knowledge-base token statistics: etfs-and-mutual-funds](mds/kb-token-stats-etfs-and-mutual-funds.md): the same for the 50 `etfs-and-mutual-funds` pages (tested and indexed).
-- [Evaluation summary](mds/kb-eval-summary.md): retrieval and answer-quality results for every tested category, and
-  combined. Category docs and the summary are generated by `python -m scripts.kb_report`.
-- [Ticker directory](mds/ticker-index.md): every US-listed stock and ETF (symbol + company name) so names, mistyped tickers
-  ("NUU" → NU) and misspelt companies ("nvdia") resolve without Yahoo. Refresh with `python -m src.rag.build_tickers`.
-- [yfinance library reference](mds/yfinance-capabilities.md): what the `yfinance` library (our Yahoo Finance data
-  source) can fetch, checked live against version 1.7.0: per-ticker data, ETF/fund holdings, sectors, market summary,
-  calendars and screeners; what the app uses today and candidate additions.
-- [Agent code map](mds/agent-code-map.md): where each agent and workflow step lives in the code (function, file, helpers),
-  and the steps to add a new node.
-- [Agent tools](mds/agent-tools.md): which tools each agent calls and the data source behind each tool.
+## Goals tab
+
+A savings goal (target amount, horizon, current savings, monthly contribution, risk tolerance) is projected with the
+risk profile's assumed return and a Monte Carlo simulation (`POST /api/sessions/{id}/goals/project`; 2,000 runs, percentile
+bands per year and "the monthly amount that reaches the target in 80% of runs"; settings under `monte_carlo` in `config.yaml`),
+with an illustrative stock/bond/cash split. Goals are saved per session, and the latest one is what the Goal and Tax
+agents read in the chat ("how is my plan taxed?").
 
 ## Chatbot orchestrator (LangGraph)
 
+Eight agents (**Q&A, Tax, Market, News, Portfolio, Goal, Calculator, Clarify**) sit between the routing steps
+(proofread, router, topic), two guard nodes (read-only, off-topic) and the checking and writing steps. The graph is
+built in `get_graph()` in `src/workflow/graph.py`; every node is a function in `src/workflow/nodes.py`.
+
 ```mermaid
 flowchart LR
-    START([START: user message]) --> proofread[proofread<br/><i>fix spelling, grammar,<br/>abbreviations</i>]
-    proofread --> router{router<br/>LLM intent classifier<br/>or keyword fallback}
+    START([START: user message]) --> proofread[proofread<br/><i>fix spelling, grammar,<br/>abbreviations, complete a follow-up</i>]
+    proofread --> router[router<br/><i>LLM intent classifier<br/>or keyword fallback,<br/>resolves companies</i>]
+    router --> topic{topic<br/><i>which conversation topic:<br/>continue, return to, or new<br/>+ earlier chats as background</i>}
 
-    router -- qa --> qa_agent[qa_agent<br/><i>knowledge base</i>]
-    router -- tax --> tax_agent[tax_agent<br/><i>knowledge base, tax framing</i>]
-    router -- market --> market_agent[market_agent<br/><i>tool calling: quote, performance,<br/>company and fund profiles</i>]
-    router -- news --> news_agent[news_agent<br/><i>live headlines + news index</i>]
-    router -- portfolio --> portfolio_agent[portfolio_agent<br/><i>portfolio calculator</i>]
-    router -- goal --> goal_agent[goal_agent<br/><i>goal projection maths</i>]
-    router -- calc --> calc_agent[calc_agent<br/><i>LLM plan, Python computes</i>]
-    router -- clarify only --> clarify[clarify<br/><i>unreadable message</i>]
-    router -- asks to change something --> read_only[read_only<br/><i>flag: Finnie is read-only</i>]
-    router -- not about finance --> off_topic[off_topic<br/><i>decline: finance only</i>]
+    topic -- qa --> qa_agent[qa_agent<br/><i>knowledge base</i>]
+    topic -- tax --> tax_agent[tax_agent<br/><i>US federal tax: Python estimate<br/>from tax_rules.yaml, what-if tools,<br/>tax knowledge base</i>]
+    topic -- market --> market_agent[market_agent<br/><i>tool calling: quotes, performance,<br/>sectors, company and fund profiles</i>]
+    topic -- news --> news_agent[news_agent<br/><i>live headlines, news index,<br/>Tavily web news</i>]
+    topic -- portfolio --> portfolio_agent[portfolio_agent<br/><i>portfolio report data</i>]
+    topic -- goal --> goal_agent[goal_agent<br/><i>goal projection maths</i>]
+    topic -- calc --> calc_agent[calc_agent<br/><i>sourced equations,<br/>Python computes</i>]
+    topic -- unreadable, alone --> clarify[clarify<br/><i>asks to rephrase</i>]
+    topic -- asks to change something --> read_only[read_only<br/><i>guard: Finnie is read-only</i>]
+    topic -- not about finance --> off_topic[off_topic<br/><i>guard: finance only</i>]
 
     qa_agent --> verifier
     tax_agent --> verifier
@@ -196,7 +243,7 @@ flowchart LR
     off_topic --> verifier
 
     verifier{verifier<br/>recheck each new output once:<br/>answered / not_found / need_info}
-    verifier -- not_found,<br/>not yet researched --> research[research<br/>LLM picks Wikipedia topics<br/>exact-title lookup]
+    verifier -- not_found,<br/>not yet researched --> research[research<br/>Wikipedia by exact title,<br/>then the web via Tavily]
     research -- recheck what it found --> verifier
     verifier -- still not_found after research<br/>and fewer than 3 replans --> replan{replan<br/>LLM picks agents not yet tried<br/>that could supply what is missing}
     replan -. picked agents run,<br/>then back to the verifier .-> qa_agent & tax_agent & market_agent & news_agent & portfolio_agent & goal_agent & calc_agent
@@ -207,13 +254,15 @@ flowchart LR
     synthesizer[synthesizer<br/>writes only from answered outputs;<br/>calculations + follow-ups passed through] --> followups[followups<br/>suggest a calculation, an example,<br/>a related question]
     followups --> compliance[compliance<br/>strip advice + add disclaimer]
     compliance --> END([END: answer + sources + trace + choices])
-    END -. user clicks a choice:<br/>new message .-> START
+    END -. after the reply: topic and summary saved,<br/>a clicked choice is a new message .-> START
 ```
 
 Which tools each agent calls, and the data source behind each tool, are mapped in [Agent tools](mds/agent-tools.md). Where each agent lives in the code (function, file, helpers) is in [Agent code map](mds/agent-code-map.md).
 
 The router can pick several agents for one question; they run in parallel. If no intent matches, it falls back to
-`qa_agent`; `clarify`, `read_only` and `off_topic` run only when they are the sole intent (`route_after_router` in `src/workflow/nodes.py`).
+`qa_agent`; `clarify`, `read_only` and `off_topic` run only when they are the sole intent (`route_after_router` in
+`src/workflow/nodes.py`, applied after the topic step). Adding or renaming a node means updating `FLOW_NODES` in
+`graph.py` (the UI layout); `tests/test_flow.py` checks it matches the compiled graph.
 
 ### Guardrails
 
@@ -232,8 +281,10 @@ The router can pick several agents for one question; they run in parallel. If no
 - **No personal advice.** Compliance removes advice-like sentences ("you should buy…", promised returns) and appends the
   disclaimer to every answer (`src/workflow/safety.py`). Questions like "should I buy X?" are answered with facts and
   concepts, plus a note that Finnie can't say what to buy or sell.
-- **Grounded answers.** The synthesizer writes only from agent outputs the verifier accepted. Calculations are done in
-  Python and shown word for word.
+- **Grounded answers.** The synthesizer writes only from agent outputs the verifier accepted. Calculations and tax
+  figures are done in Python and shown word for word.
+
+### Steps and agents
 
 - **Proofread** (`proofread_node` in `nodes.py`): with an LLM, rewrites the message with spelling, grammar and
   abbreviations fixed ("tsla last 10 yrs" → "TSLA over the last 10 years"), and turns a follow-up into a complete question
@@ -243,32 +294,61 @@ The router can pick several agents for one question; they run in parallel. If no
   Without an LLM the message passes through and a follow-up is recognised by its wording.
 - **Conversation context** (`src/workflow/context.py`): each answer is saved with what the turn used, in `messages.context`:
   the corrected question, its intents, the companies, the period and the figures the agents reported (prices, period
-  returns). The next turn starts from it: proofread completes the follow-up with it, the router adds the earlier companies
-  ("which did better?", "compare to X"), the market agent reuses the period, and the calculator is given the figures
-  ("if SBUX rose 2%" uses the quoted price). A message that isn't a follow-up starts afresh, except a calculation, which
-  keeps the subject.
+  returns, the tax estimate). The next turn starts from it: proofread completes the follow-up with it, the router adds the
+  earlier companies ("which did better?", "compare to X"), the market agent reuses the period, the Tax agent redoes its
+  estimate ("what if I'm married?"), and the calculator is given the figures ("if SBUX rose 2%" uses the quoted price). A
+  message that isn't a follow-up starts afresh, except a calculation, which keeps the subject.
 - **Router** (`src/workflow/router.py`, `nodes.py`): LLM intent classifier when a model is connected, keyword/regex
   fallback otherwise. Q&A is the default. Goal Planning, Portfolio and Tax run only when the message explicitly asks
   for their job (a savings plan or how much to save, an analysis of the user's own holdings, tax treatment or
   tax-advantaged accounts); mentioning retirement, saving or an amount is not enough ("I plan to retire with $1 million
-  and need $50,000 a year" goes to Q&A and the Calculator, not Goal Planning).
-- **Companies in market and news questions** are resolved once, by the router, with the recent conversation (`entities["companies"]`):
-  the LLM corrects misspellings ("nvdia" → NVIDIA) and resolves "them" / "the same sector" to the company discussed earlier,
-  then Yahoo maps the name to a ticker. A price question that names nothing we can identify asks which company is meant
-  (it does not fall through to Wikipedia). News about "the same sector / industry / peers" shows live headlines for the
-  largest companies in the company's Yahoo industry (`industry_peers` in `src/core/market_service.py`).
+  and need $50,000 a year" goes to Q&A and the Calculator, not Goal Planning). A message laying out a whole tax situation
+  (a salary, a rental, a stock sale) goes to the Tax agent even when the LLM picks the Calculator.
+- **Companies and markets** are resolved once, by the router, with the recent conversation (`entities["companies"]`;
+  `symbols.subjects` in `src/workflow/symbols.py`): one LLM call corrects misspellings ("nvdia" → NVIDIA), resolves "them"
+  / "the same sector" to the company discussed earlier and separates companies from markets (currencies, crypto,
+  commodities, rates, indices, sectors; [mds/market-symbols.md](mds/market-symbols.md)); the symbol directory and Yahoo
+  map names to tickers. A price question that names nothing we can identify asks which company is meant.
+- **Topic** (`topic_node`, `src/workflow/topics.py`; [mds/topic-memory.md](mds/topic-memory.md)): decides which topic of
+  the conversation the message belongs to: the one just discussed, an older one it names again ("back to Tesla", whose
+  subject, period and figures then fill in what the message leaves out), or a new one, linked to earlier chats about the
+  same thing, whose dated summaries reach the synthesizer as background. After the reply, `topics.record_turn` gives the
+  turn a topic and a one-sentence summary. The similarity thresholds are still provisional (`topics:` in `config.yaml`).
 - **Agents** report a status with their output: `answered`, `not_found` (nothing usable yet) or `need_info` (a
-  follow-up question for the user). They are wrapped so a failure is recorded in state and the other agents still
-  answer. Q&A and tax search the knowledge base (Qdrant, `src/rag/`); market concepts without a ticker are `not_found`
-  so research looks them up.
+  follow-up question for the user). They are wrapped (`safe()`) so a failure is recorded in state and the other agents
+  still answer.
+  - *Q&A* searches the knowledge base (top 5 chunks, cited by section); below `rag.min_score` (0.68) it is `not_found`.
+  - *Tax* ([mds/agent-tax-agent.md](mds/agent-tax-agent.md)) owns every tax figure, **US federal only**. "I earn $200k,
+    stocks made $30k, how much tax?" is read by the LLM into kinds of income (each amount checked to be the user's, none
+    left out) and computed in Python by `src/core/income_tax.py` from `src/data/tax_rules.yaml` (2025 and 2026, all four
+    filing statuses, credits, a rental with the passive-loss limit, a home sale with the Section 121 exclusion, the IRA
+    limit). The answer is numbered steps; the open point that moves the total most is asked with answer buttons. With a
+    tool-calling model it first picks a what-if tool (an extra amount, Roth vs traditional, a sale's gain…). It explains
+    rules from the `tax-notes`, `taxes-and-accounts` and `retirement` categories, and the tax on a saved Goals plan.
+  - *Market* is a tool-calling agent over `src/workflow/market_tools.py`: the LLM picks quotes, performance over a
+    period, sector and industry boards, company and fund profiles; Python computes every figure. A keyword path covers
+    basic mode.
+  - *News* answers "latest on AAPL" from the live feed and a question with a topic ("NVDA news about export
+    restrictions") by similarity search over `finnie_news` ([mds/news-topic-similarity.md](mds/news-topic-similarity.md)),
+    adding Tavily web news when fewer than 3 relevant stories are found. A story shown in an answer has its page read
+    and summarized (Yahoo gives headlines only). It never falls through to Wikipedia.
+  - *Portfolio* answers from the same data and maths as the Portfolio tab (below), so the numbers match.
+  - *Goal* projects savings toward a target and reads the saved Goals plan.
+  - *Calculator*: see below. *Clarify* asks to rephrase a message that can't be understood.
 - **Verifier** rechecks every output before anything is written. It runs again after research and after each replan
   round, but checks each output only once:
   - a knowledge-base answer whose chunks don't actually answer the question (LLM check) becomes `not_found` and goes to
     research;
-  - a **researched** (Wikipedia) answer gets the same check. If it doesn't answer either, the output stays `not_found`,
-    the check's note on what is missing is kept for replan, and the research is kept aside as a last-resort fallback;
+  - a **researched** answer gets the same check. If it doesn't answer either, the output stays `not_found`, the check's
+    note on what is missing is kept for replan, and the research is kept aside as a last-resort fallback;
   - a `need_info` follow-up gets 2–3 clickable **choices**, written as messages the user would send (for example
     "I want to save $20,000 for a house in 3 years").
+- **Research** handles `not_found`: the LLM names Wikipedia concept articles (once per pass, shared by every agent
+  being researched), each fetched by exact title (a search is used only if the title doesn't exist, and a result must
+  share a word with it). Without an LLM, the router's keyword query is searched. If Wikipedia has nothing that answers,
+  a second pass sends the question (only the question; never the conversation or your portfolio) to
+  [Tavily](https://docs.tavily.com) and uses up to 3 page extracts, each cited by title and domain; social sites are
+  excluded (`tavily.exclude_domains`). What it finds goes back to the verifier.
 - **Replan** (the loop back to the agents): when an output is still `not_found` after research, the LLM is told which
   agents already ran and what is missing, and picks agents **not yet tried** that could supply it (for example Q&A
   found only what an ETF is, so it hands "popular ETFs and their performance" to News). The picked agents run in
@@ -278,31 +358,27 @@ The router can pick several agents for one question; they run in parallel. If no
   found; if nothing answered at all, from the research the verifier found incomplete, and the reply says what it
   couldn't cover.
 - **Calculator** (`src/workflow/calc_pipeline.py`, `src/workflow/calc.py`, `src/core/calc_plan.py`; design in
-  [mds/calc-pipeline-design.md](mds/calc-pipeline-design.md)): separate LLM steps (1) understand the question, (2) define
-  what to calculate, (3) find each standard equation in the knowledge base **and** on the web (Tavily), copied as the
-  source writes it (LaTeX, Greek letters) and converted by Python into its own notation, with an LLM judge
-  checking that the two agree and fit the question (a second search when they don't; it asks you if they still
-  disagree), (4) fill the equation's variables; then Python checks the numbers (none invented, every number in the
-  question used, the formula solves the source's equation), computes the result and shows the working with the
-  equations' verbatim quotes and links. Questions no single equation answers (paying 3% of a balance each month,
+  [mds/calc-pipeline-design.md](mds/calc-pipeline-design.md)), on `gpt-4o`: separate LLM steps (1) understand the
+  question, (2) define what to calculate, one target per part of the question, (3) find each standard equation in the
+  knowledge base **and** on the web (Tavily), copied as the source writes it and converted by Python into its own
+  notation, with an LLM judge checking that the two agree and fit the question (a second search when they don't; it asks
+  you if they still disagree), (4) fill the equation's variables; then Python checks the numbers (none invented, every
+  number in the question used, the formula solves the source's equation), computes the result and shows the working with
+  the equations' verbatim quotes and links. Questions no single equation answers (paying 3% of a balance each month,
   withdrawals rising with inflation) get a period-by-period model designed by the LLM and checked by its own test cases
   ([mds/calc-plan-design.md](mds/calc-plan-design.md)), marked as not sourced. Numbers you didn't give are marked
   *(sample)*. Asking to see a calculation ("show me an example of how to calculate WACC") gives a worked example with
   sample numbers and the quoted formula. Without an LLM a keyword fallback covers growth and doubling time with
-  `src/core/calculators.py`.
-  Measured in [mds/calc-eval.md](mds/calc-eval.md). "How much should I save each month to reach $X" stays with Goal
-  Planning.
+  `src/core/calculators.py`. "How much should I save each month to reach $X" stays with Goal Planning, and tax
+  questions with the Tax agent. After changing a prompt or the model, run `python -m scripts.eval_calc`.
 - **Illustrate**: conceptual answers about numeric topics come with a worked example straight away, without being asked.
   The LLM picks the fitting calculation and sample numbers (compound interest → growth of $10,000 at 6% over 10 years;
   mortgages → a loan payment; inflation → purchasing power; APY → APY from APR …), and the Calculator computes it
   exactly. It's shown under "Example with sample numbers". Non-numeric topics (e.g. what a green bond is) get none. To
   go deeper, the follow-up suggestions offer the same calculation with different numbers.
-- **Research** handles `not_found`: the LLM names Wikipedia concept articles (once per pass, shared by every agent
-  being researched), each fetched by exact title (a search is used only if the title doesn't exist, and a result must
-  share a word with it). Without an LLM, the router's keyword query is searched. What it finds goes back to the verifier.
 - **Synthesizer** writes the reply from `answered` outputs only and may not add facts of its own; if something wasn't
-  covered it says so. Follow-up questions and "couldn't find" messages are passed through unchanged. **Compliance**
-  removes advice-like sentences and appends the disclaimer.
+  covered it says so. Follow-up questions, calculator results and the Tax agent's steps are passed through unchanged.
+  **Compliance** removes advice-like sentences and appends the disclaimer.
 - **Follow-ups**: after a real answer, the followups node suggests up to three next questions: a worked calculation
   with example numbers (which goes to the Calculator when clicked), a request for a real-life example, and a related
   concept. They must be questions in the user's voice; anything else is dropped. This costs one extra LLM call per answer.
@@ -322,20 +398,64 @@ The router can pick several agents for one question; they run in parallel. If no
   default 85%) and − / + under "Boxes" change the size of the squares (60–200%, default 100%); the two are independent of each other and of the panel's zoom. Click a percentage to reset it; both are remembered. Nodes stay
   lit at least ~0.3 s so instant steps (basic mode) are still visible, and the answer appears once the panel has caught
   up. Node layout comes from `GET /api/chat/flow`; `tests/test_flow.py` keeps it in step with the graph.
-- Every reply stores a **trace** ("How I answered" in the UI), the agents used, source citations and any choices.
+- Every reply stores a **trace** ("How I answered" in the UI), the agents used, source citations and any choices, and
+  with Langfuse keys set each turn is traced there too (`src/core/tracing.py`).
 
-**Without an API key** the chat runs in *basic mode*: excerpts from Wikipedia plus the calculators. To enable full AI answers put one key in `.env` (see `.env.example`) and install that provider's package:
+## Metrics and evaluations
 
-| Key | Package |
-|---|---|
-| `ANTHROPIC_API_KEY` | `pip install langchain-anthropic` |
-| `OPENAI_API_KEY` | `pip install langchain-openai` |
-| `GOOGLE_API_KEY` | `pip install langchain-google-genai` |
+Every measurement in the repo, newest first within each group. Each report says how to regenerate it. **Stale** means
+the code it measures has changed since the run, so the numbers describe an older version of Finnie.
 
-`llm.provider: auto` in `config.yaml` uses the first provider whose key is set. Knowledge-base ingest from Wikipedia: `python -m src.kb.ingest --dry-run`.
+**Whole chat (end to end)**
 
-**Optional: Tavily web search as Research's last resort.** Add `TAVILY_API_KEY=<your key>` to `.env` (from app.tavily.com).
-When the knowledge base and Wikipedia have nothing that answers a question, Research sends the question (only the
-question; never the conversation or your portfolio) to [Tavily](https://docs.tavily.com) and uses up to 3 page extracts,
-each cited by title and domain. The verifier checks them like Wikipedia results, and social sites are excluded
-(`tavily.exclude_domains` in `config.yaml`). Without the key, Research stops at Wikipedia as before.
+| Report | Run | What it measures | Headline | Status |
+|---|---|---|---|---|
+| [Conversation eval, cross-topic](mds/conversation-eval-cross.md) ([HTML](mds/data/conversation-eval-cross.html)) | 2026-11-04 | 30 conversations, 321 turns through the real workflow; answered and graded by `gpt-4o-mini` | relevance 4.71/5, faithfulness 0.96, correctness 4.57/5, completeness 0.95; median 11.1 s a turn | **Stale**: before the Tax agent rebuild (Nov 24–27), topic memory (Nov 26) and the Calculator's move to `gpt-4o` (Nov 27) |
+| [Conversation eval](mds/conversation-eval.md) ([HTML](mds/data/conversation-eval.html)) | 2026-11-04 | 9 conversations, 38 turns; same method | relevance 4.74/5, faithfulness 0.99, correctness 4.50/5, completeness 0.96; median 10.7 s a turn | **Stale**: same as above |
+
+**Agents**
+
+| Report | Run | What it measures | Headline | Status |
+|---|---|---|---|---|
+| [Calculator chain eval](mds/calc-chain-eval.md) | 2026-11-27 | 30 three-message calculation conversations, expected figures within 0.5% | 20/30 chains, 77/90 messages (up from 6/30 before `gpt-4o`) | Current |
+| [Calculator eval](mds/calc-eval.md) | 2026-11-27 | 26 single calculation questions against Python references | 18/26 passed (4 after the repair round) | Current |
+| [Tax agent eval](mds/tax-eval.md) | 2026-11-27 | 43 cases (87 messages): who answered, filing status, how each amount was sorted, tax within $1 | 43/43 cases | Current |
+| [News: topic or latest](mds/news-topic-similarity.md) | 2026-11-23 | Similarity scores that decide whether a news question has a topic | threshold measurements per question | Current |
+| [News index eval](mds/news-eval.md) | 2026-10-01 snapshot | 190 Yahoo stories, 51 questions: retrieval and answer quality, title+summary vs title only | hit@5 40/40, MRR 1.0; relevance 4.76, faithfulness 0.96 | Older: measures the index alone, before web news and article excerpts were added |
+
+**Knowledge base (retrieval and answer quality, 512- vs 250-token chunks)**
+
+| Report | Run | Headline (max 250) | Status |
+|---|---|---|---|
+| [Evaluation summary, all categories](mds/kb-eval-summary.md) | 2026-11-24/25 | 252 questions: hit@5 246, MRR 0.864, 756 tokens to the LLM; relevance 4.94, faithfulness 0.98, correctness 4.88, completeness 0.94 | Current except the two tax notes added 2026-11-26 |
+| [basics](mds/kb-token-stats-basics.md) | 2026-09-30 | 50 pages | Current |
+| [bonds](mds/kb-token-stats-bonds.md) | 2026-09-30 | 50 pages | Current |
+| [stocks](mds/kb-token-stats-stocks.md) | 2026-10-01 | 150 pages | Current |
+| [etfs-and-mutual-funds](mds/kb-token-stats-etfs-and-mutual-funds.md) | 2026-10-01 | 50 pages | Current |
+| [taxes-and-accounts](mds/kb-token-stats-taxes-and-accounts.md) | 2026-11-25 | 338 pages, US sections only | Current |
+| [retirement](mds/kb-token-stats-retirement.md) | 2026-11-24 | 15 pages | Current |
+| [tax-notes](mds/kb-token-stats-tax-notes.md) | 2026-11-25 | 9 of the 11 notes | Missing the home-office and wash-sale notes (added 2026-11-26) |
+| [goal-planning](mds/kb-token-stats-goal-planning.md) | 2026-10-02 | 150 pages | Measured, **not indexed** |
+| [RAG data design: validation](mds/rag-data-design.md#validation) | 2026-09-30 | Why 250-token chunks: nearly equal quality at about 35% fewer tokens | Decision record |
+
+**Data sources (checked live)**
+
+| Report | Checked | What |
+|---|---|---|
+| [Market symbols](mds/market-symbols.md) | 2026-10-26/27 | Currencies, crypto, commodities, rates, indices and sectors checked against Yahoo |
+| [Ticker directory](mds/ticker-index.md) | 2026-10-03 | Every US-listed stock and ETF; lookup checks for names and mistyped tickers |
+| [yfinance library reference](mds/yfinance-capabilities.md) | 2026-10-02 | What yfinance 1.7.0 can fetch, called live |
+
+## Design notes
+
+Decision records live in [`mds/`](mds/README.md):
+
+- [RAG data design](mds/rag-data-design.md): how the knowledge base is stored (collection → category → document →
+  section → chunk), why Qdrant over FAISS, and why each section is one chunk (never merged; split only above 250 tokens).
+- [Agent code map](mds/agent-code-map.md): where each agent and workflow step lives in the code, and the steps to add a
+  new node. [Agent tools](mds/agent-tools.md): which tools each agent calls and the data source behind each tool.
+- [Tax agent](mds/agent-tax-agent.md), [Portfolio agent: data needs](mds/agent-portfolio-agent.md).
+- [Calculator pipeline](mds/calc-pipeline-design.md) and [Calculator plan engine](mds/calc-plan-design.md).
+- [News index and News agent](mds/news-index.md), [News: topic or latest](mds/news-topic-similarity.md).
+- [Topic memory](mds/topic-memory.md), [Market symbols](mds/market-symbols.md), [Ticker directory](mds/ticker-index.md).
+- [Read-only guardrail](mds/read-only-guardrail.md), [Topic guardrail](mds/topic-guardrail.md).
