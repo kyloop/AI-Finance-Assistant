@@ -31,14 +31,30 @@ One command starts both servers (backend :8000, frontend :5173); Ctrl+C stops bo
 ./dev.sh
 ```
 
-First-time setup (Python 3.11+; Node is installed into the virtualenv with nodeenv):
+First-time setup needs **Python 3.11 or newer**. On a Mac, `python3` may be Apple's 3.9 and `python` may not exist,
+so check with `python3 --version` and, if it's older than 3.11, install a newer one (e.g. `brew install python@3.12`)
+and create the virtualenv with it. Node is installed into the virtualenv with nodeenv:
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate   # any Python 3.11+; after activation `python` is that version
 pip install -r requirements.txt       # includes langchain-openai; see the key table below for other providers
 pip install nodeenv && nodeenv -p     # puts node and npm in .venv/bin, which dev.sh expects
+cp .env.example .env                  # then fill in the keys you have (all optional, see below)
 python -m scripts.seed_db             # creates finnie.db (or the Turso database), seeds glossary + KB metadata; idempotent
 ```
+
+**Knowledge base.** The proof-of-concept vector database (the `finnie_kb`, `finnie_news` and `finnie_symbols`
+collections) is hosted on **Qdrant Cloud** and is used when `QDRANT_CLUSTER_ENDPOINT` and `QDRANT_CLUSTER_API_KEY` are
+in `.env`. It is not in this repository. Without those keys, build a local copy once before relying on knowledge-base
+answers; it goes to `src/data/qdrant/`, and the app must be stopped while it builds:
+
+```bash
+python -m src.rag.build_index         # downloads the Wikipedia pages in src/data/kb_topics.yaml, chunks, embeds (several minutes)
+python -m src.rag.build_tickers       # the ticker and company-name directory (finnie_symbols)
+```
+
+Until then the app still runs, but the Q&A and Tax agents answer from live Wikipedia instead of the knowledge base.
+The news collection fills itself while the app runs.
 
 Or run the two servers in separate terminals:
 
@@ -56,7 +72,8 @@ cd frontend && npm run build          # tsc --noEmit + vite build; the only fron
 
 ### Keys and settings (`.env`)
 
-Everything is optional; without any key the app runs in basic mode on sample data. All tunables (cache TTLs, RAG
+Copy [.env.example](.env.example) to `.env` to start. Everything is optional; without any key the app runs in basic
+mode. All tunables (cache TTLs, RAG
 thresholds, risk-profile returns, feature flags) are in `config.yaml`.
 
 | Variable | What it turns on |
