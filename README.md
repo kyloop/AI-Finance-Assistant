@@ -9,6 +9,10 @@ by the LLM. Finnie explains and looks things up; it gives no personal advice and
 [spec.md](spec.md) is the product spec; [mds/](mds/README.md) holds the design decision records and the measurements
 behind them (see [Metrics and evaluations](#metrics-and-evaluations)).
 
+**Slides:** [presentation/finnie-overview.pptx](presentation/finnie-overview.pptx) is a 23-slide overview of Finnie:
+what it does, the architecture and the question-to-answer flow, the eight agents, how the Calculator, News and Tax
+agents work, the knowledge base and the evaluation results, how it runs in production and what comes next.
+
 ## Current setup
 
 | | |
